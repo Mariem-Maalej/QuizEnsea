@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -20,9 +21,10 @@ public class ExamParser {
             Pattern.compile("\\(\\s*(\\d+(?:[.,]\\d+)?)\\s*points?\\s*\\)\\.?",
                     Pattern.CASE_INSENSITIVE);
 
-    // Grading box of an open question: "F G VG", "F P G PG VG" (2+ short uppercase tokens)
+    // Grading box of an open question: "F G VG", "F P G PG VG", "f p j", "0 1 2", "0 0,5 1"
+    // (2+ short tokens). Only used on questions without answer choices.
     private static final Pattern SCORE_BOX_PATTERN =
-            Pattern.compile("^[A-Z]{1,3}(?:\\s+[A-Z]{1,3})+$");
+            Pattern.compile("^[A-Za-z0-9]{1,3}(?:[.,]\\d)?(?:\\s+[A-Za-z0-9]{1,3}(?:[.,]\\d)?)+$");
 
     // Dotted answer lines of an open question
     private static final Pattern DOTTED_LINE_PATTERN =
@@ -205,11 +207,23 @@ public class ExamParser {
                 i++;
             }
 
+            // Open question: dotted answer lines, or nothing but grading boxes after the
+            // statement (answer area drawn as a rectangle, which is not text).
+            boolean hasChoiceLines = false;
+            for (int k = i; k < lines.size(); k++) {
+                String t = lines.get(k).text().trim();
+                if (!DOTTED_LINE_PATTERN.matcher(t).matches() && !isScoreBox(t)) {
+                    hasChoiceLines = true;
+                    break;
+                }
+            }
+            boolean openLike = openQuestion || !hasChoiceLines;
+
             List<String> scoreLevels = new ArrayList<>();
             String statement = "";
             for (String part : statementLines) {
                 // The grading box can sit at the end of a statement line, after a wide gap.
-                if (openQuestion) {
+                if (openLike) {
                     int tab = part.lastIndexOf('\t');
                     if (tab >= 0) {
                         String tail = normalizeSpaces(part.substring(tab + 1));
@@ -233,6 +247,7 @@ public class ExamParser {
 
             // 3. Remaining lines: answers, or grading box + dotted lines for open questions.
             List<String> answers = new ArrayList<>();
+            List<String> answerArea = new ArrayList<>();   // answer lines, tabs kept
             int answerLineCount = 0;
             PdfLine previous = null;
             StringBuilder raw = new StringBuilder();
@@ -248,12 +263,13 @@ public class ExamParser {
                     continue;
                 }
                 String flat = normalizeSpaces(text);
-                if (openQuestion && SCORE_BOX_PATTERN.matcher(flat).matches()) {
+                if (openLike && isScoreBox(text)) {
                     scoreLevels.addAll(List.of(flat.split(" ")));
                     previous = null;
                     continue;
                 }
 
+                answerArea.add(text);
                 if (text.indexOf('\t') >= 0) {
                     // Answers laid out side by side.
                     for (String cell : text.split("\t")) {
@@ -273,10 +289,19 @@ public class ExamParser {
                 }
             }
 
+            List<String> lettered = splitOnAnswerLetters(answerArea);
+            if (lettered != null) {
+                answers = lettered;
+            } else {
+                removeAnswerLetters(answers);
+            }
+
             String type;
             if (multipleAnswers) {
                 type = "QCM";
-            } else if (openQuestion || !scoreLevels.isEmpty()) {
+            } else if (openLike || !scoreLevels.isEmpty() || answers.isEmpty()) {
+                // No answer choices means the student writes the answer: an open question,
+                // even when its answer area is a box or lines drawn as graphics (not text).
                 type = "QuestionLibre";
             } else {
                 type = "QCU";
@@ -302,6 +327,79 @@ public class ExamParser {
         String prev = previous.text().trim();
         boolean reachesMargin = previous.endX() >= rightMargin - 2 * bodyFontSize;
         return reachesMargin && !endsSentence(prev);
+    }
+
+    /**
+     * A grading box ("F G VG", "0 1 2") is a line of short labels set close together. Answers
+     * laid out side by side ("0  10  20 …") are separated by wide gaps, which the extractor
+     * marks with tabs, so a line with a tab is never a grading box.
+     */
+    private static boolean isScoreBox(String line) {
+        return line.indexOf('\t') < 0 && SCORE_BOX_PATTERN.matcher(normalizeSpaces(line)).matches();
+    }
+
+    /**
+     * In AMC's "ensemble" layout each answer box is labelled A, B, C… and the label comes out
+     * glued to the answer ("A Elle est codée sur 48 bits."). Removes it when every answer of
+     * the question starts with the next letter in order.
+     */
+    private static void removeAnswerLetters(List<String> answers) {
+        if (answers.size() < 2) {
+            return;
+        }
+        for (int k = 0; k < answers.size(); k++) {
+            String a = answers.get(k);
+            char expected = (char) ('A' + k);
+            if (a.length() < 3 || a.charAt(0) != expected || a.charAt(1) != ' ') {
+                return;
+            }
+        }
+        answers.replaceAll(a -> a.substring(2).trim());
+    }
+
+    /**
+     * AMC "ensemble" boxes put a letter (A, B, C…) before every answer. When the answers are
+     * laid out in columns, several of them come out on the same line ("A TCP B ICMP C HTTP")
+     * and the column order mixes them up, so the letters are used as separators: the text
+     * after each letter, up to the next letter, is one answer. Lines without a letter are
+     * wrapped text and go to the answer before them. The answers are returned in letter order.
+     *
+     * Returns null (the caller keeps the line-based split) unless the area starts with "A" and
+     * the letters found are exactly A, B, C… each once, every one followed by some text.
+     */
+    private static List<String> splitOnAnswerLetters(List<String> area) {
+        if (area.isEmpty()) {
+            return null;
+        }
+        TreeMap<Character, String> byLetter = new TreeMap<>();
+        Character current = null;
+        for (String line : area) {
+            for (String token : normalizeSpaces(line).split(" ")) {
+                if (token.isEmpty()) {
+                    continue;
+                }
+                if (token.length() == 1 && token.charAt(0) >= 'A' && token.charAt(0) <= 'Z') {
+                    char letter = token.charAt(0);
+                    if (byLetter.containsKey(letter)) {
+                        return null;                       // same letter twice: not box labels
+                    }
+                    byLetter.put(letter, "");
+                    current = letter;
+                } else if (current == null) {
+                    return null;                           // text before the first letter
+                } else {
+                    byLetter.put(current, joinWrapped(byLetter.get(current), token));
+                }
+            }
+        }
+        if (byLetter.size() < 2 || byLetter.firstKey() != 'A'
+                || byLetter.lastKey() - 'A' != byLetter.size() - 1) {
+            return null;                                   // not a contiguous A, B, C… run
+        }
+        if (byLetter.containsValue("")) {
+            return null;                                   // a letter alone is an answer, not a label
+        }
+        return new ArrayList<>(byLetter.values());
     }
 
     private static boolean endsSentence(String s) {
